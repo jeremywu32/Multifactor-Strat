@@ -1,0 +1,68 @@
+WRDS / CRSP CIZ (Version 2) — Processed Daily Stock Data Field Dictionary
+Source table: crsp.dsf_v2
+Dataset: S&P 500 Historical Daily Stock Panel
+Raw input: sp500_full_data.pq
+Processing script: data_process.py
+Output file: sp500_processed_data.pq
+Verified Parquet structure: 2,576,683 rows; 37 columns (19 original + 18 derived)
+
+Field Name              | Description / Annotation
+------------------------+-----------------------------------------------------------------------------------------------------------------------
+permno                  | CRSP Permanent Security Identifier. Unique, persistent identifier for an individual security, including across ticker changes.
+permco                  | CRSP Permanent Company Identifier. Unique, persistent identifier for the issuing company; one company may have multiple PERMNOs.
+ticker                  | Trading ticker symbol associated with the security on the observation date; may change over time.
+siccd                   | Standard Industrial Classification (SIC) code used to categorize the company's industry.
+dlycaldt                | Daily Calendar Date. Trading date associated with the daily security observation (YYYY-MM-DD).
+dlyopen                 | Daily Open. First reported trading price after the regular market opens (USD per share).
+dlyhigh                 | Daily High. Highest reported transaction price during the regular trading session (USD per share).
+dlylow                  | Daily Low. Lowest reported transaction price during the regular trading session (USD per share).
+dlyclose                | Daily Close. Last transaction price during the regular trading session (USD per share).
+dlyprc                  | Daily Price. Last regular-session transaction price; if unavailable, CRSP may use the average of closing bid and ask quotes (USD per share).
+dlyret                  | Daily Total Return. Daily investment return including ordinary dividend income and applicable delisting effects; expressed as a decimal ratio.
+dlyretx                 | Daily Price Return. Daily return excluding ordinary dividends, reflecting price appreciation and applicable non-ordinary distributions; decimal ratio.
+dlyvol                  | Daily Share Volume. Raw number of shares traded during the day, not split-adjusted (shares).
+dlyprcvol               | Daily Price-Volume Product. DlyPrc multiplied by DlyVol; a proxy for traded dollar value, NOT actual transaction-level dollar volume (USD).
+shrout                  | Shares Outstanding. Total shares outstanding, reported in THOUSANDS of shares; confirm the observation's timing and adjustment basis.
+dlycap                  | Daily Market Capitalization. DlyPrc multiplied by shares outstanding; reported in THOUSANDS of US dollars.
+dlycumfacpr             | Daily Cumulative Price Adjustment Factor. Cumulative factor used to put prices before and after split/distribution events on a comparable basis.
+dlycumfacshr            | Daily Cumulative Shares/Volume Adjustment Factor. Cumulative factor used to put shares and volume before and after split-type events on a comparable basis.
+dlydelflg               | Daily Delisting Flag. 'Y' indicates a delisting return is present on the observation; 'N' indicates a non-delisting return is present.
+ohlcv_missing_flag      | Binary (int8). 1 if any of DlyOpen, DlyHigh, DlyLow, DlyClose or DlyVol is missing; 0 otherwise.
+non_trading_flag        | Binary (int8). 1 if DlyVol equals 0 OR all four OHLC prices and DlyVol are missing, except when DlyDelFlg is Y; 0 otherwise. Suspected non-trading, NOT a confirmed trading-halt indicator.
+return_missing_flag     | Binary (int8). 1 if either DlyRet or DlyRetX is missing; 0 otherwise.
+shares_invalid_flag     | Binary (int8). 1 if ShrOut is missing or <= 0; 0 otherwise.
+adjustment_invalid_flag | Binary (int8). 1 if either DlyCumFacPr or DlyCumFacShr is missing or <= 0; 0 otherwise.
+ticker_missing_flag     | Binary (int8). 1 if Ticker is missing or consists solely of whitespace; 0 otherwise.
+amount_missing_flag     | Binary (int8). 1 if DlyPrcVol is missing; 0 otherwise. Does not assess the quality of nonmissing values.
+marketcap_missing_flag  | Binary (int8). 1 if DlyCap is missing; 0 otherwise. Does not assess the quality of nonmissing values.
+delisting_flag          | Binary (int8). 1 if DlyDelFlg equals Y (case-insensitive); 0 otherwise. Flags a delisting-return record, not necessarily every day of a delisting process.
+zero_volume_flag        | Binary (int8). 1 if DlyVol equals exactly 0; 0 otherwise (including missing DlyVol).
+turnover                | Daily share turnover (decimal ratio): DlyVol / (ShrOut * 1,000). Set to missing if ShrOut is invalid, any raw OHLCV input is missing, DlyVol is zero, or DlyVol is negative. E.g., 0.02 means 2%.
+adj_open                | Corporate-action-adjusted daily open (USD per adjusted share): DlyOpen / DlyCumFacPr. Set to missing if either cumulative adjustment factor is invalid or any raw OHLCV input is missing.
+adj_high                | Corporate-action-adjusted daily high (USD per adjusted share): DlyHigh / DlyCumFacPr. Subject to the same invalid-factor and OHLCV-missing masks as AdjOpen.
+adj_low                 | Corporate-action-adjusted daily low (USD per adjusted share): DlyLow / DlyCumFacPr. Subject to the same invalid-factor and OHLCV-missing masks as AdjOpen.
+adj_close               | Corporate-action-adjusted daily close (USD per adjusted share): DlyClose / DlyCumFacPr. Subject to the same invalid-factor and OHLCV-missing masks as AdjOpen.
+adj_volume              | Corporate-action-adjusted share volume: DlyVol * DlyCumFacShr. Set to missing if either cumulative adjustment factor is invalid or DlyVol is negative; missing raw volume remains missing.
+adj_price_missing_flag  | Binary (int8). 1 if at least one of AdjOpen, AdjHigh, AdjLow or AdjClose is missing after processing; 0 otherwise.
+turnover_missing_flag   | Binary (int8). 1 if computed Turnover is missing after processing; 0 otherwise.
+
+Processing notes:
+- All *_flag fields are stored as int8: 1 = condition detected; 0 = condition not detected. These flags are not universally interchangeable.
+- Turnover is a DECIMAL RATIO, not a percentage. ShrOut is expressed in thousands of shares; hence the 1,000 multiplier in the denominator.
+- Turnover uses an intentionally strict OHLCV-missing mask, even though its mathematical definition only needs DlyVol and ShrOut.
+- AdjOpen/AdjHigh/AdjLow/AdjClose are masked when ANY OHLCV field is missing (including DlyVol), even though raw volume is not needed for price adjustment.
+- Adjustment-invalid masking checks BOTH DlyCumFacPr and DlyCumFacShr for the adjusted OHLC and adjusted volume outputs, although each formula directly uses only one factor.
+- Zero-volume observations are excluded from Turnover by the processing script, but are not automatically missing in AdjVolume.
+- NonTradingFlag is a heuristic for suspected absent/zero trading activity; it is not an official exchange trading halt classification.
+- DelistingFlag identifies records flagged by DlyDelFlg. The processing script does not delete those records.
+- Prices are adjusted using CRSP cumulative adjustment factors; they are NOT total-return prices incorporating ordinary cash-dividend reinvestment.
+- DlyPrcVol is a price-volume PRODUCT (dollar-value proxy); it is not an observed trade-by-trade dollar-volume sum or VWAP.
+- Null values are preserved or introduced by the described masks. The script does not forward-fill, interpolate, or delete input rows.
+- PERMNO plus DlyCalDt is the intended security-date key; the script does NOT check or resolve duplicate rows or missing stock-date records.
+- No columns named ohlc_invalid_flag, duplicate_flag, turnover_change, or amount_proxy_usd are present in this verified processed Parquet file.
+
+References:
+- Original WRDS_CRSP_Field_Dictionary(1).txt: descriptions of the 19 raw CRSP fields.
+- data_process.py: exact logic of the 18 derived fields and data-quality flags.
+- CRSP US Stock & Indexes Database Guide, Flat File Format 2.0 (CIZ):
+  https://www.crsp.org/wp-content/uploads/guides/CRSP_US_Stock_%26_Indexes_Database_Guide_Flat_File_Format_2.0.pdf

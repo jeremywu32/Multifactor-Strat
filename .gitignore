@@ -1,0 +1,17 @@
+
+# Credentials
+.env
+*.env
+
+# macOS
+.DS_Store
+
+# WRDS data
+*.pq
+*.parquet
+cache/
+
+# Python
+__pycache__/
+*.pyc
+.idea/
