@@ -22,6 +22,41 @@ class CalculateFactors:
             'corr_ret_turnd_1M': 'Change in turnover rate vs. return (same day)',
             'corr_ret_turnd_post_1M': 'Change in turnover rate vs. return (turnover leads by one day)',
             'corr_ret_turnd_prior_1M': 'Change in turnover rate vs. return (price or return leads by one day)',
+            },
+            'VOL_FACTOR_NAMES': {
+            'vol_std_1M': '1-month return volatility',
+            'vol_std_3M': '3-month return volatility',
+            'vol_std_6M': '6-month return volatility',
+            'vol_downstd_1M': '1-month downside volatility',
+            'vol_downstd_3M': '3-month downside volatility',
+            'vol_downstd_6M': '6-month downside volatility',
+            'vol_upstd_1M': '1-month upside volatility',
+            'vol_upstd_3M': '3-month upside volatility',
+            'vol_upstd_6M': '6-month upside volatility',
+            'vol_upshadow_avg_1M': '1-month normalized upper shadow, mean',
+            'vol_upshadow_avg_3M': '3-month normalized upper shadow, mean',
+            'vol_upshadow_avg_6M': '6-month normalized upper shadow, mean',
+            'vol_upshadow_std_1M': '1-month normalized upper shadow, standard deviation',
+            'vol_upshadow_std_3M': '3-month normalized upper shadow, standard deviation',
+            'vol_upshadow_std_6M': '6-month normalized upper shadow, standard deviation',
+            'vol_downshadow_avg_1M': '1-month normalized lower shadow, mean',
+            'vol_downshadow_avg_3M': '3-month normalized lower shadow, mean',
+            'vol_downshadow_avg_6M': '6-month normalized lower shadow, mean',
+            'vol_downshadow_std_1M': '1-month normalized lower shadow, standard deviation',
+            'vol_downshadow_std_3M': '3-month normalized lower shadow, standard deviation',
+            'vol_downshadow_std_6M': '6-month normalized lower shadow, standard deviation',
+            'vol_w_downshadow_avg_1M': '1-month Williams lower shadow, mean',
+            'vol_w_downshadow_avg_3M': '3-month Williams lower shadow, mean',
+            'vol_w_downshadow_avg_6M': '6-month Williams lower shadow, mean',
+            'vol_w_downshadow_std_1M': '1-month Williams lower shadow, standard deviation',
+            'vol_w_downshadow_std_3M': '3-month Williams lower shadow, standard deviation',
+            'vol_w_downshadow_std_6M': '6-month Williams lower shadow, standard deviation',
+            'vol_w_upshadow_avg_1M': '1-month Williams upper shadow, mean',
+            'vol_w_upshadow_avg_3M': '3-month Williams upper shadow, mean',
+            'vol_w_upshadow_avg_6M': '6-month Williams upper shadow, mean',
+            'vol_w_upshadow_std_1M': '1-month Williams upper shadow, standard deviation',
+            'vol_w_upshadow_std_3M': '3-month Williams upper shadow, standard deviation',
+            'vol_w_upshadow_std_6M': '6-month Williams upper shadow, standard deviation',
             }
         }
         self._get_data()
@@ -121,6 +156,231 @@ class CalculateFactors:
                 "corr_ret_turnd_prior_1M":
                     rolling_corr(turn_change, ret.shift(1))
             }
+
+            # 6. Combine stock-level factors
+            factor_df = pd.DataFrame(factors, index=group.index)
+
+            # Do not publish a factor for an invalid current day
+            factor_df = factor_df.where(valid, axis=0)
+
+            factor_df["equity"] = group["ticker"]
+            factor_df.index.name = "date"
+
+            # 7. Filter output dates AFTER rolling calculation
+            if self.start_date is not None:
+                factor_df = factor_df.loc[
+                    factor_df.index >= pd.Timestamp(self.start_date)
+                    ]
+
+            if self.end_date is not None:
+                factor_df = factor_df.loc[
+                    factor_df.index <= pd.Timestamp(self.end_date)
+                    ]
+
+            # 8. Convert wide format to long format
+            long_df = factor_df.reset_index().melt(
+                id_vars=["date", "equity"],
+                value_vars=list(factor_names.keys()),
+                var_name="factor_code",
+                value_name="factor_value"
+            )
+
+            # Remove unavailable factor values
+            long_df = long_df.dropna(
+                subset=["equity", "factor_value"]
+            )
+
+            # Map factor codes to factor names
+            long_df["factor_name"] = (
+                long_df["factor_code"].map(factor_names)
+            )
+
+            all_factors.append(
+                long_df[
+                    ["date", "factor_name", "equity", "factor_value"]
+                ]
+            )
+
+        # 9. Concatenate all securities
+        result = pd.concat(all_factors, ignore_index=True)
+
+        result = result.sort_values(
+            ["date", "equity", "factor_name"]
+        ).reset_index(drop=True)
+
+        return result
+
+    def calculate_vol_factors(self):
+        """Volatility factor family (CICC Equity Factor Construction, Exhibit 16).
+
+        Window lengths are expressed in trading days, using 252 trading days
+        per year: 1M = 21, 3M = 63, 6M = 126.
+
+        Factor definitions (per stock, over the trailing window):
+            vol_std_*        std of daily returns
+            vol_downstd_*    std of daily returns, negative days only
+            vol_upstd_*      std of daily returns, positive days only
+            vol_upshadow_*   (H - max(O, C)) / H
+            vol_downshadow_* (min(O, C) - L) / L
+            vol_w_upshadow_* (H - C) / H
+            vol_w_downshadow_* (C - L) / L
+
+        Shadows are computed from RAW dly prices rather than the corporate
+        action adjusted prices. A split scales O, H, L and C by the same
+        factor, so the ratio is invariant to the adjustment; using raw prices
+        avoids injecting noise from dlycumfacpr.
+
+        Returns use dlyretx (price return, excluding ordinary dividends),
+        matching the correlation factor family which also uses dlyretx.
+        """
+        factor_names = self.factor_names["VOL_FACTOR_NAMES"]
+
+        # 1. Prepare data
+        cols = [
+            "permno", "ticker", "dlycaldt",
+            "dlyopen", "dlyhigh", "dlylow", "dlyclose",
+            "dlyretx"
+        ]
+
+        df = self.cleaned_data[cols].copy()
+        df["dlycaldt"] = pd.to_datetime(df["dlycaldt"])
+
+        df = df.sort_values(["permno", "dlycaldt"])
+
+        # Ensure one observation per security-date
+        if df.duplicated(["permno", "dlycaldt"]).any():
+            raise ValueError("Duplicate PERMNO-date observations found.")
+
+        # 2. Construct common trading calendar
+        calendar = pd.DatetimeIndex(
+            df["dlycaldt"].dropna().unique()
+        ).sort_values()
+
+        # 3. Trailing windows in trading days (252 trading days per year)
+        windows = {
+            "1M": 21,
+            "3M": 63,
+            "6M": 126,
+        }
+
+        all_factors = []
+
+        # 4. Calculate each stock separately
+        for permno, group in df.groupby("permno", sort=False):
+
+            group = group.set_index("dlycaldt")
+
+            # Preserve missing trading days
+            stock_calendar = calendar[
+                (calendar >= group.index.min())
+                & (calendar <= group.index.max())
+                ]
+            group = group.reindex(stock_calendar)
+
+            # Mask invalid market observations. This mask is deliberately
+            # independent of turnover: a volatility factor must not become
+            # unavailable merely because the stock did not trade that day.
+            valid = (
+                group["dlyopen"].notna()
+                & group["dlyhigh"].notna()
+                & group["dlylow"].notna()
+                & group["dlyclose"].notna()
+                & group["dlyretx"].notna()
+            )
+
+            # Prices must be strictly positive.
+            price_positive = (
+                (group["dlyopen"] > 0)
+                & (group["dlyhigh"] > 0)
+                & (group["dlylow"] > 0)
+                & (group["dlyclose"] > 0)
+            )
+            valid = valid & price_positive
+
+            # Plausibility check on the daily low. CRSP records a handful of
+            # corrupted lows (0.0001 on the 2010-05-06 flash crash, 8.00 on
+            # 2015-08-24) that are far below the open and close. Such a low
+            # would explode the shadow ratios and then contaminate every
+            # trailing window that contains it. A real daily low is never
+            # below half of the lower of the open and close.
+            body_low = group[["dlyopen", "dlyclose"]].min(axis=1)
+            valid = valid & (group["dlylow"] >= 0.5 * body_low)
+
+            ret = group["dlyretx"].where(valid)
+            open_ = group["dlyopen"].where(valid)
+            high = group["dlyhigh"].where(valid)
+            low = group["dlylow"].where(valid)
+            close = group["dlyclose"].where(valid)
+
+            # Daily normalized shadows
+            up_shadow = (high - pd.concat(
+                [open_, close], axis=1).max(axis=1)) / high
+            down_shadow = (pd.concat(
+                [open_, close], axis=1).min(axis=1) - low) / low
+            w_up_shadow = (high - close) / high
+            w_down_shadow = (close - low) / low
+
+            # 5. Calculate every factor for every window length
+            factors = {}
+
+            for tag, window in windows.items():
+
+                # Rolling window must be fully observed. `min_periods` on a
+                # rolling operation counts NON-MISSING observations, so the
+                # downside/upside series below (which mask out half the
+                # days) would never reach `window` valid values. The
+                # observed-window test is therefore applied separately.
+                observed = ret.rolling(
+                    window=window, min_periods=window
+                ).count()
+
+                # Return volatility over the full window
+                factors[f"vol_std_{tag}"] = ret.rolling(
+                    window=window, min_periods=window
+                ).std()
+
+                # Downside volatility: negative days only. The window is
+                # required to be fully observed, but the standard deviation
+                # is taken over the negative days it contains.
+                downside = ret.where(ret < 0)
+                factors[f"vol_downstd_{tag}"] = downside.rolling(
+                    window=window, min_periods=2
+                ).std().where(observed == window)
+
+                # Upside volatility: positive days only
+                upside = ret.where(ret > 0)
+                factors[f"vol_upstd_{tag}"] = upside.rolling(
+                    window=window, min_periods=2
+                ).std().where(observed == window)
+
+                # Normalized shadow statistics
+                factors[f"vol_upshadow_avg_{tag}"] = up_shadow.rolling(
+                    window=window, min_periods=window
+                ).mean()
+                factors[f"vol_upshadow_std_{tag}"] = up_shadow.rolling(
+                    window=window, min_periods=window
+                ).std()
+
+                factors[f"vol_downshadow_avg_{tag}"] = down_shadow.rolling(
+                    window=window, min_periods=window
+                ).mean()
+                factors[f"vol_downshadow_std_{tag}"] = down_shadow.rolling(
+                    window=window, min_periods=window
+                ).std()
+
+                factors[f"vol_w_upshadow_avg_{tag}"] = w_up_shadow.rolling(
+                    window=window, min_periods=window
+                ).mean()
+                factors[f"vol_w_upshadow_std_{tag}"] = w_up_shadow.rolling(
+                    window=window, min_periods=window
+                ).std()
+
+                factors[f"vol_w_downshadow_avg_{tag}"] = w_down_shadow.rolling(
+                    window=window, min_periods=window
+                ).mean()
+                factors[f"vol_w_downshadow_std_{tag}"] = w_down_shadow.rolling(
+                    window=window, min_periods=window
+                ).std()
 
             # 6. Combine stock-level factors
             factor_df = pd.DataFrame(factors, index=group.index)
