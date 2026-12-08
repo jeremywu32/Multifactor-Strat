@@ -57,6 +57,18 @@ class CalculateFactors:
             'vol_w_upshadow_std_1M': '1-month Williams upper shadow, standard deviation',
             'vol_w_upshadow_std_3M': '3-month Williams upper shadow, standard deviation',
             'vol_w_upshadow_std_6M': '6-month Williams upper shadow, standard deviation',
+            },
+            'DISTRIBUTION_FACTOR_NAMES': {
+                'distribution_ret_avg': 'Mean holding return',
+                'distribution_ret_std': 'Holding return standard deviation',
+                'distribution_ret_skew': 'Holding return skewness',
+                'distribution_ret_kurt': 'Holding return kurtosis',
+                'distribution_max_prob_ret': 'Return at the modal holding-cost bucket',
+                'distribution_bal': 'Share of holdings near break-even',
+                'distribution_profit_l': 'Share of holdings with large gains',
+                'distribution_profit_s': 'Share of holdings with small gains',
+                'distribution_loss_s': 'Share of holdings with small losses',
+                'distribution_loss_l': 'Share of holdings with large losses',
             }
         }
         self._get_data()
@@ -434,3 +446,210 @@ class CalculateFactors:
         ).reset_index(drop=True)
 
         return result
+
+    @staticmethod
+    def _initialize_distribution(price, turn, bucket_width=0.005):
+        """Grinblatt & Han (2005), Eq. (4), finite-history normalization.
+
+        Inputs are chronological, with turnover expressed as a replacement
+        probability in [0, 1]. Return log-price bucket IDs, probability mass,
+        and the observed historical coverage before normalization.
+        """
+        price = np.asarray(price, dtype=float)
+        turn = np.asarray(turn, dtype=float)
+        if (price.ndim != 1 or price.shape != turn.shape or not len(price)
+                or not np.isfinite(price).all() or (price <= 0).any()
+                or not np.isfinite(turn).all() or (turn < 0).any()
+                or (turn > 1).any()):
+            raise ValueError("Invalid initialization price or turnover.")
+
+        # Weight of shares bought on day s and surviving through the last day.
+        survival = np.r_[np.cumprod((1 - turn[:0:-1]))[::-1], 1.0]
+        weights = turn * survival
+        coverage = float(weights.sum())
+        if coverage <= 0:
+            return np.empty(0, dtype=np.int64), np.empty(0), coverage
+
+        # Fixed log grid anchored at price 1: does not use future prices.
+        bucket_ids = np.rint(np.log(price) / np.log1p(bucket_width)).astype(np.int64)
+        bucket_ids, inverse = np.unique(bucket_ids, return_inverse=True)
+        weights = np.bincount(inverse, weights=weights / coverage)
+        active = weights > 0
+        return bucket_ids[active], weights[active], coverage
+
+    @staticmethod
+    def _update_distribution(bucket_ids, weights, new_price, turn,
+                             bucket_width=0.005):
+        """Decay old holdings and add today's acquisitions at adjusted close."""
+        if turn == 0:
+            return bucket_ids, weights
+
+        new_id = int(np.rint(np.log(new_price) / np.log1p(bucket_width)))
+        if turn == 1:
+            return np.array([new_id], dtype=np.int64), np.array([1.0])
+
+        weights *= (1 - turn)
+        idx = np.searchsorted(bucket_ids, new_id)
+        if idx < len(bucket_ids) and bucket_ids[idx] == new_id:
+            weights[idx] += turn
+        else:
+            bucket_ids = np.insert(bucket_ids, idx, new_id)
+            weights = np.insert(weights, idx, turn)
+
+        return bucket_ids, weights
+
+    @staticmethod
+    def _get_distribution_statistics(bucket_ids, weights, current_price,
+                                     bucket_width=0.005):
+        """Ten CICC Exhibit 52 factors, using weighted population moments."""
+        # Normalize a temporary array only to remove floating-point drift.
+        weights = weights / weights.sum()
+        prices = np.exp(bucket_ids * np.log1p(bucket_width))
+        ret = current_price / prices - 1
+        mean = np.dot(weights, ret)
+        centered = ret - mean
+        std = np.sqrt(np.dot(weights, centered ** 2))
+
+        skew = kurt = np.nan
+        if std > 1e-12:
+            standardized = centered / std
+            skew = np.dot(weights, standardized ** 3)
+            kurt = np.dot(weights, standardized ** 4) - 3
+
+        # Assign each boundary to exactly one interval.
+        return {
+            "distribution_ret_avg": mean,
+            "distribution_ret_std": std,
+            "distribution_ret_skew": skew,
+            "distribution_ret_kurt": kurt,
+            "distribution_max_prob_ret": ret[np.argmax(weights)],
+            "distribution_bal": weights[(ret >= -0.02) & (ret <= 0.02)].sum(),
+            "distribution_profit_l": weights[ret > 0.10].sum(),
+            "distribution_profit_s": weights[(ret > 0.02) & (ret <= 0.10)].sum(),
+            "distribution_loss_s": weights[(ret >= -0.10) & (ret < -0.02)].sum(),
+            "distribution_loss_l": weights[ret < -0.10].sum(),
+        }
+
+    def calculate_distribution_factors(self, init_window=1260,
+                                       bucket_width=0.005,
+                                       min_init_coverage=0.0):
+        """Holding cost distribution factors (CICC Exhibit 52).
+
+        Initialize with Grinblatt & Han (2005), Eq. (4), over init_window
+        trading days, then update recursively with daily turnover. Publish
+        end-of-day factors starting on the next valid day after initialization.
+
+        Turnover must be a decimal (1% = 0.01); ratios above 1 are capped at 1
+        for the linear replacement model. Unknown observations reset the state;
+        explicit zero-turnover observations with valid prices preserve it.
+        Flagged rows never produce factors. min_init_coverage optionally rejects
+        initializations with insufficient observed mass; no cutoff by default.
+        Initialization diagnostics are stored in self.distribution_init_diagnostics.
+        """
+        if (not isinstance(init_window, (int, np.integer)) or init_window < 1
+                or not np.isfinite(bucket_width) or bucket_width <= 0
+                or not np.isfinite(min_init_coverage)
+                or not 0 <= min_init_coverage <= 1):
+            raise ValueError("Invalid distribution factor parameters.")
+
+        factor_names = self.factor_names["DISTRIBUTION_FACTOR_NAMES"]
+        result_cols = ["date", "factor_name", "equity", "factor_value"]
+
+        # 1. Prepare data
+        cols = ["permno", "ticker", "dlycaldt", "turnover", "adj_close",
+                "ohlcv_missing_flag"]
+        df = self.cleaned_data[cols].copy()
+        df["dlycaldt"] = pd.to_datetime(df["dlycaldt"])
+        if df["dlycaldt"].isna().any():
+            raise ValueError("Missing trading dates.")
+        df = df.sort_values(["permno", "dlycaldt"])
+        if df.duplicated(["permno", "dlycaldt"]).any():
+            raise ValueError("Duplicate PERMNO-date observations found.")
+
+        # 2. Construct common trading calendar
+        calendar = pd.DatetimeIndex(df["dlycaldt"].unique()).sort_values()
+        all_factors = []
+        diagnostics = []
+        start_date = pd.Timestamp(self.start_date) if self.start_date is not None else None
+        end_date = pd.Timestamp(self.end_date) if self.end_date is not None else None
+
+        # 3. Calculate each stock separately
+        for permno, group in df.groupby("permno", sort=False):
+            group = group.set_index("dlycaldt")
+            stock_calendar = calendar[(calendar >= group.index.min()) &
+                                      (calendar <= group.index.max())]
+            group = group.reindex(stock_calendar)
+            if end_date is not None:
+                group = group.loc[group.index <= end_date]
+            price = group["adj_close"].to_numpy(dtype=float, na_value=np.nan)
+            raw_turn = group["turnover"].to_numpy(dtype=float, na_value=np.nan)
+            flag = group["ohlcv_missing_flag"].eq(0).fillna(False).to_numpy(dtype=bool)
+            price_valid = np.isfinite(price) & (price > 0)
+            turn_valid = np.isfinite(raw_turn) & (raw_turn >= 0)
+            valid = price_valid & turn_valid & flag
+            # An explicit zero turnover with a valid close can be carried
+            # through even if OHLCV is flagged, but never published then.
+            known_zero = price_valid & turn_valid & (raw_turn == 0)
+            usable = valid | known_zero
+            turn = np.clip(raw_turn, 0, 1)
+            records = []
+            bucket_ids = weights = None
+            segment_start = 0
+
+            # 4. Initialize and recursively update the distribution
+            for t in range(len(group)):
+                if not usable[t]:
+                    # Unknown trading activity cannot be treated as zero.
+                    bucket_ids = weights = None
+                    segment_start = t + 1
+                    continue
+
+                if weights is None:
+                    if t - segment_start + 1 < init_window:
+                        continue
+                    lo = t - init_window + 1
+                    ids, mass, coverage = self._initialize_distribution(
+                        price[lo:t + 1], turn[lo:t + 1], bucket_width)
+                    if coverage <= 0 or coverage < min_init_coverage:
+                        continue
+                    bucket_ids, weights = ids, mass
+                    diagnostics.append({"permno": permno, "date": group.index[t],
+                                        "coverage": coverage})
+                    continue  # First factor is on the next trading day.
+
+                bucket_ids, weights = self._update_distribution(
+                    bucket_ids, weights, price[t], turn[t], bucket_width)
+
+                # 5. Calculate factors only on requested, valid output dates.
+                date = group.index[t]
+                if not valid[t] or (start_date is not None and date < start_date):
+                    continue
+                factors = self._get_distribution_statistics(
+                    bucket_ids, weights, price[t], bucket_width)
+                factors["date"] = date
+                factors["equity"] = group["ticker"].iloc[t]
+                records.append(factors)
+
+            # 6. Convert stock-level factors into the existing long format.
+            if not records:
+                continue
+            factor_df = pd.DataFrame.from_records(records)
+            long_df = factor_df.melt(
+                id_vars=["date", "equity"],
+                value_vars=list(factor_names.keys()),
+                var_name="factor_code", value_name="factor_value")
+            long_df = long_df.dropna(subset=["equity", "factor_value"])
+            long_df["factor_name"] = long_df["factor_code"].map(factor_names)
+            all_factors.append(long_df[result_cols])
+
+        self.distribution_init_diagnostics = pd.DataFrame(
+            diagnostics, columns=["permno", "date", "coverage"])
+
+        # 7. Concatenate all securities and preserve the four-column API.
+        if not all_factors:
+            return pd.DataFrame({"date": pd.Series(dtype="datetime64[ns]"),
+                                 "factor_name": pd.Series(dtype=object),
+                                 "equity": pd.Series(dtype=object),
+                                 "factor_value": pd.Series(dtype=float)})
+        result = pd.concat(all_factors, ignore_index=True)
+        return result.sort_values(["date", "equity", "factor_name"]).reset_index(drop=True)
