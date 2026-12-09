@@ -1,23 +1,3 @@
-"""Momentum and reversal factors for the project's processed CRSP daily panel.
-
-Based on CICC Equity Factor Construction, Exhibit 04. One month and one
-year are 20 and 252 trading sessions. The M and A labels follow the exhibit.
-The range factors use summed daily price returns within each tail of the
-daily high-low range ranking, taking floor(20% of the window) per tail.
-The adjusted high/low ratio measures the daily range. Ties are ordered
-chronologically. Days since the yearly high uses the most recent tied high.
-
-The explicit reversal score is the negative of the 20-session return.
-Price-limit and earnings-event factors require fields absent from this panel.
-Signals use data through the close on the signal date and are available for
-subsequent trades. Supply point-in-time membership to restrict both the
-daily ranking universe and published signals to actual constituents.
-
-Run from the repository root with Python 3.10+, pandas 1.4+, NumPy and
-PyArrow: python momentum_reversal.py --start-date 2015-01-01
-Use --input and --membership to select alternate Parquet paths.
-"""
-
 from __future__ import annotations
 
 import argparse
