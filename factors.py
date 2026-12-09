@@ -70,6 +70,37 @@ class CalculateFactors:
                 'distribution_loss_s': 'Share of holdings with small losses',
                 'distribution_loss_l': 'Share of holdings with large losses',
             }
+            
+            'LIQ_FACTOR_NAMES': {
+                'liq_turn_avg_1M': '1-month mean turnover rate',
+                'liq_turn_avg_3M': '3-month mean turnover rate',
+                'liq_turn_avg_6M': '6-month mean turnover rate',
+            
+                'liq_turn_std_1M': '1-month turnover rate standard deviation',
+                'liq_turn_std_3M': '3-month turnover rate standard deviation',
+                'liq_turn_std_6M': '6-month turnover rate standard deviation',
+            
+                'liq_vstd_1M': '1-month traded value-to-volatility ratio',
+                'liq_vstd_3M': '3-month traded value-to-volatility ratio',
+                'liq_vstd_6M': '6-month traded value-to-volatility ratio',
+            
+                'liq_amihud_avg_1M': '1-month Amihud illiquidity, mean',
+                'liq_amihud_avg_3M': '3-month Amihud illiquidity, mean',
+                'liq_amihud_avg_6M': '6-month Amihud illiquidity, mean',
+            
+                'liq_amihud_std_1M': '1-month Amihud illiquidity, standard deviation',
+                'liq_amihud_std_3M': '3-month Amihud illiquidity, standard deviation',
+                'liq_amihud_std_6M': '6-month Amihud illiquidity, standard deviation',
+            
+                'liq_shortcut_avg_1M': '1-month shortest-path illiquidity, mean',
+                'liq_shortcut_avg_3M': '3-month shortest-path illiquidity, mean',
+                'liq_shortcut_avg_6M': '6-month shortest-path illiquidity, mean',
+            
+                'liq_shortcut_std_1M': '1-month shortest-path illiquidity, standard deviation',
+                'liq_shortcut_std_3M': '3-month shortest-path illiquidity, standard deviation',
+                'liq_shortcut_std_6M': '6-month shortest-path illiquidity, standard deviation',
+            },
+
         }
         self._get_data()
 
@@ -653,3 +684,219 @@ class CalculateFactors:
                                  "factor_value": pd.Series(dtype=float)})
         result = pd.concat(all_factors, ignore_index=True)
         return result.sort_values(["date", "equity", "factor_name"]).reset_index(drop=True)
+    
+    def calculate_liquidity_factors(self):
+        """Liquidity factor family (CICC Equity Factor Construction, Exhibit 28).
+
+        Trailing windows of 21, 63 and 126 trading days.
+
+        Daily traded value is proxied by CRSP dlyprcvol.
+        Returns use dlyretx, excluding ordinary dividends.
+        """
+
+        factor_names = self.factor_names["LIQ_FACTOR_NAMES"]
+
+        # 1. Prepare data
+        cols = [
+            "permno", "ticker", "dlycaldt",
+            "turnover", "dlyprcvol", "dlyretx",
+            "dlyopen", "dlyhigh", "dlylow", "dlyclose"
+        ]
+
+        df = self.cleaned_data[cols].copy()
+        df["dlycaldt"] = pd.to_datetime(df["dlycaldt"])
+
+        df = df.sort_values(["permno", "dlycaldt"])
+
+        # Ensure one observation per security-date
+        if df.duplicated(["permno", "dlycaldt"]).any():
+            raise ValueError("Duplicate PERMNO-date observations found.")
+
+        # 2. Construct common trading calendar
+        calendar = pd.DatetimeIndex(
+            df["dlycaldt"].dropna().unique()
+        ).sort_values()
+
+        # 3. Define trailing windows
+        windows = {
+            "1M": 21,
+            "3M": 63,
+            "6M": 126,
+        }
+
+        all_factors = []
+
+        # 4. Calculate each stock separately
+        for permno, group in df.groupby("permno", sort=False):
+
+            group = group.set_index("dlycaldt")
+
+            stock_calendar = calendar[
+                (calendar >= group.index.min())
+                & (calendar <= group.index.max())
+            ]
+
+            group = group.reindex(stock_calendar)
+
+            # Extract and validate daily variables
+            turn = group["turnover"]
+            turn = turn.where(np.isfinite(turn) & (turn >= 0))
+
+            value = group["dlyprcvol"]
+            value = value.where(np.isfinite(value) & (value >= 0))
+
+            ret = group["dlyretx"]
+            ret = ret.where(np.isfinite(ret))
+
+            open_ = group["dlyopen"]
+            high = group["dlyhigh"]
+            low = group["dlylow"]
+            close = group["dlyclose"]
+
+            # Validate OHLC observations
+            valid_ohlc = (
+                np.isfinite(open_)
+                & np.isfinite(high)
+                & np.isfinite(low)
+                & np.isfinite(close)
+                & (open_ > 0)
+                & (high > 0)
+                & (low > 0)
+                & (close > 0)
+                & (high >= open_)
+                & (high >= close)
+                & (low <= open_)
+                & (low <= close)
+                & (low >= 0.5 * pd.concat(
+                    [open_, close], axis=1
+                ).min(axis=1))
+            )
+
+            # Positive traded value for division
+            positive_value = value.where(value > 0)
+
+            # Daily Amihud illiquidity
+            amihud = ret.abs() / positive_value
+
+            # Daily shortest-path illiquidity
+            shortest_path = (
+                2 * (high - low) - (open_ - close).abs()
+            ).where(valid_ohlc)
+
+            shortcut = shortest_path / positive_value
+
+            # Remove nonfinite ratios
+            amihud = amihud.where(np.isfinite(amihud))
+            shortcut = shortcut.where(np.isfinite(shortcut))
+
+            # 5. Calculate factors for every window
+            factors = {}
+
+            for tag, window in windows.items():
+
+                # Mean turnover
+                factors[f"liq_turn_avg_{tag}"] = turn.rolling(
+                    window=window, min_periods=window
+                ).mean()
+
+                # Turnover standard deviation
+                factors[f"liq_turn_std_{tag}"] = turn.rolling(
+                    window=window, min_periods=window
+                ).std()
+
+                # Traded value-to-volatility ratio
+                traded_value = value.rolling(
+                    window=window, min_periods=window
+                ).sum()
+
+                volatility = ret.rolling(
+                    window=window, min_periods=window
+                ).std()
+
+                factors[f"liq_vstd_{tag}"] = (
+                    traded_value /
+                    volatility.where(volatility > 0)
+                )
+
+                # Mean Amihud illiquidity
+                factors[f"liq_amihud_avg_{tag}"] = amihud.rolling(
+                    window=window, min_periods=window
+                ).mean()
+
+                # Amihud illiquidity standard deviation
+                factors[f"liq_amihud_std_{tag}"] = amihud.rolling(
+                    window=window, min_periods=window
+                ).std()
+
+                # Mean shortest-path illiquidity
+                factors[f"liq_shortcut_avg_{tag}"] = shortcut.rolling(
+                    window=window, min_periods=window
+                ).mean()
+
+                # Shortest-path illiquidity standard deviation
+                factors[f"liq_shortcut_std_{tag}"] = shortcut.rolling(
+                    window=window, min_periods=window
+                ).std()
+
+            # 6. Combine stock-level factors
+            factor_df = pd.DataFrame(
+                factors, index=group.index
+            )
+
+            factor_df = factor_df.replace(
+                [np.inf, -np.inf], np.nan
+            )
+
+            factor_df["equity"] = group["ticker"]
+            factor_df.index.name = "date"
+
+            # 7. Filter output dates AFTER rolling calculation
+            if self.start_date is not None:
+                factor_df = factor_df.loc[
+                    factor_df.index >= pd.Timestamp(self.start_date)
+                ]
+
+            if self.end_date is not None:
+                factor_df = factor_df.loc[
+                    factor_df.index <= pd.Timestamp(self.end_date)
+                ]
+
+            # 8. Convert wide format to long format
+            long_df = factor_df.reset_index().melt(
+                id_vars=["date", "equity"],
+                value_vars=list(factor_names.keys()),
+                var_name="factor_code",
+                value_name="factor_value"
+            )
+
+            # Remove unavailable factor values
+            long_df = long_df.dropna(
+                subset=["equity", "factor_value"]
+            )
+
+            # Map factor codes to factor names
+            long_df["factor_name"] = (
+                long_df["factor_code"].map(factor_names)
+            )
+
+            all_factors.append(
+                long_df[
+                    ["date", "factor_name", "equity", "factor_value"]
+                ]
+            )
+
+        # 9. Concatenate all securities
+        result_cols = [
+            "date", "factor_name", "equity", "factor_value"
+        ]
+
+        if not all_factors:
+            return pd.DataFrame(columns=result_cols)
+
+        result = pd.concat(all_factors, ignore_index=True)
+
+        result = result.sort_values(
+            ["date", "equity", "factor_name"]
+        ).reset_index(drop=True)
+
+        return result
