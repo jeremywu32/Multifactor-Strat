@@ -71,6 +71,7 @@ class CalculateFactors:
                 'distribution_loss_s': 'Share of holdings with small losses',
                 'distribution_loss_l': 'Share of holdings with large losses',
             },
+
             'LIQ_FACTOR_NAMES': {
                 'liq_turn_avg_1M': '1-month mean turnover rate',
                 'liq_turn_avg_3M': '3-month mean turnover rate',

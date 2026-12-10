@@ -16,7 +16,7 @@ class FactorEvaluation:
         DATA_PATH = BASE_DIR / "sp500_data" / "sp500_processed_data.pq"
         FACTOR_PATH = BASE_DIR / "factors" / "factors.pq"
         self.cleaned_data = pd.read_parquet(DATA_PATH)
-        self.factors = pd.read_parquet(FACTOR_PATH)
+        # self.factors = pd.read_parquet(FACTOR_PATH)
 
     def _resample_trading_days(self):
         df = self.cleaned_data.copy()
