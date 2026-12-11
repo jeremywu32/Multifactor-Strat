@@ -228,7 +228,7 @@ class CalculateFactors:
             # Do not publish a factor for an invalid current day
             factor_df = factor_df.where(valid, axis=0)
 
-            factor_df["equity"] = group["ticker"]
+            factor_df["equity"] = permno
             factor_df.index.name = "date"
 
             # 7. Filter output dates AFTER rolling calculation
@@ -453,7 +453,7 @@ class CalculateFactors:
             # Do not publish a factor for an invalid current day
             factor_df = factor_df.where(valid, axis=0)
 
-            factor_df["equity"] = group["ticker"]
+            factor_df["equity"] = permno
             factor_df.index.name = "date"
 
             # 7. Filter output dates AFTER rolling calculation
@@ -680,7 +680,7 @@ class CalculateFactors:
                 factors = self._get_distribution_statistics(
                     bucket_ids, weights, price[t], bucket_width)
                 factors["date"] = date
-                factors["equity"] = group["ticker"].iloc[t]
+                factors["equity"] = permno
                 records.append(factors)
 
             # 6. Convert stock-level factors into the existing long format.
@@ -869,7 +869,7 @@ class CalculateFactors:
                 [np.inf, -np.inf], np.nan
             )
 
-            factor_df["equity"] = group["ticker"]
+            factor_df["equity"] = permno
             factor_df.index.name = "date"
 
             # 7. Filter output dates AFTER rolling calculation
@@ -1013,7 +1013,7 @@ class CalculateFactors:
 
         df["daily_rank"] = df["dlyretx"].where(df["member"]).groupby(df["date"]).rank(pct=True)
         outputs = []
-        for _, stock in df.groupby("permno", sort=False):
+        for permno, stock in df.groupby("permno", sort=False):
             stock = stock.set_index("date")
             stock = stock.reindex(calendar[calendar.slice_indexer(
                 stock.index.min(), stock.index.max()
@@ -1068,12 +1068,16 @@ class CalculateFactors:
                 },
                 index=stock.index,
             )
-            equity = stock["ticker"].astype("string").str.strip()
-            publish = stock["member"].eq(True) & stock["non_trading_flag"].eq(0)
-            publish &= equity.notna() & equity.ne("")
+            publish = (
+                    stock["member"].eq(True)
+                    & stock["non_trading_flag"].eq(0)
+            )
+
             if start is not None:
                 publish &= stock.index >= start
-            values = values.loc[publish].assign(equity=equity.loc[publish])
+
+            values = values.loc[publish].assign(equity=permno)
+
             long = values.rename_axis("date").reset_index().melt(
                 id_vars=["date", "equity"], var_name="factor_code", value_name="factor_value"
             )

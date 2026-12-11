@@ -1,6 +1,8 @@
 from pathlib import Path
 from factors import CalculateFactors
+from factor_evaluation import FactorEvaluation
 import gc
+import pandas as pd
 
 
 calculate = True
@@ -19,35 +21,33 @@ if __name__ == '__main__':
             end_date="2025-12-31"
         )
 
-        # Correlation factors
-        # corr_factors = calculator.calculate_corr_factors()
-        #
-        # corr_factors.to_parquet(
-        #     FACTOR_DIR / "corr_factors.pq",
-        #     engine="pyarrow",
-        #     compression="zstd",
-        #     index=False
-        # )
-        #
-        # print("Correlation factors saved:", corr_factors.shape)
-        #
-        # del corr_factors
-        # gc.collect()
-        #
-        # # Volatility factors
-        # vol_factors = calculator.calculate_vol_factors()
-        #
-        # vol_factors.to_parquet(
-        #     FACTOR_DIR / "vol_factors.pq",
-        #     engine="pyarrow",
-        #     compression="zstd",
-        #     index=False
-        # )
-        #
-        # print("Volatility factors saved:", vol_factors.shape)
-        #
-        # del corr_factors
-        # gc.collect()
+        corr_factors = calculator.calculate_corr_factors()
+
+        corr_factors.to_parquet(
+            FACTOR_DIR / "corr_factors.pq",
+            engine="pyarrow",
+            compression="zstd",
+            index=False
+        )
+
+        print("Correlation factors saved:", corr_factors.shape)
+
+        del corr_factors
+        gc.collect()
+
+        vol_factors = calculator.calculate_vol_factors()
+
+        vol_factors.to_parquet(
+            FACTOR_DIR / "vol_factors.pq",
+            engine="pyarrow",
+            compression="zstd",
+            index=False
+        )
+
+        print("Volatility factors saved:", vol_factors.shape)
+
+        del vol_factors
+        gc.collect()
 
         liq_factors = calculator.calculate_liquidity_factors()
         liq_factors.to_parquet(
@@ -75,5 +75,84 @@ if __name__ == '__main__':
         del cost_factors
         gc.collect()
 
+        mmt_factors = calculator.calculate_momentum_reversal_factors()
+        mmt_factors.to_parquet(
+            FACTOR_DIR / "mmt_factors.pq",
+            engine="pyarrow",
+            compression="zstd",
+            index=False
+        )
+
+        print("holding cost factor saved:", mmt_factors.shape)
+
     if evaluate:
-        pass
+        IC_DIR = BASE_DIR / "ic"
+        IC_DIR.mkdir(parents=True, exist_ok=True)
+
+        factor_files = sorted(FACTOR_DIR.glob("*.pq"))
+
+        evaluator = None
+
+        for factor_path in factor_files:
+
+            print(f"\nEvaluating: {factor_path.stem}")
+
+            # Load one group of factors
+            factors = pd.read_parquet(factor_path)
+
+            # Initialize evaluator only once
+            if evaluator is None:
+                evaluator = FactorEvaluation(factors)
+
+                # Raw market data is no longer needed
+                del evaluator.cleaned_data
+
+            else:
+                evaluator.factors = factors
+                evaluator._resample_factors()
+
+            # Calculate weekly and monthly IC summary
+            weekly_summary, monthly_summary = evaluator.summarize_ic()
+
+            # Save IC summary to Excel
+            output_path = IC_DIR / f"{factor_path.stem}_ic.xlsx"
+
+            with pd.ExcelWriter(
+                    output_path, engine="openpyxl"
+            ) as writer:
+
+                weekly_summary.to_excel(
+                    writer,
+                    sheet_name="weekly",
+                    index=False
+                )
+
+                monthly_summary.to_excel(
+                    writer,
+                    sheet_name="monthly",
+                    index=False
+                )
+
+            print(f"IC summary saved: {output_path.name}")
+
+            # Release factor-specific data
+            del factors
+            del weekly_summary, monthly_summary
+
+            del evaluator.factors
+            del evaluator.weekly_factors
+            del evaluator.monthly_factors
+
+            del evaluator.weekly_ic
+            del evaluator.monthly_ic
+
+            del evaluator.weekly_ic_summary
+            del evaluator.monthly_ic_summary
+
+            gc.collect()
+
+        # Release remaining cached market returns
+        del evaluator
+        gc.collect()
+
+        print("\nAll factor evaluations completed.")

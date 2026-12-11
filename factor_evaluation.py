@@ -7,16 +7,19 @@ import pandas as pd
 
 
 class FactorEvaluation:
-    def __init__(self):
+    def __init__(self, factors):
+        self.factors = factors
         self._get_data()
         self._resample_trading_days()
+        self._resample_returns()
+        self._resample_factors()
+
 
     def _get_data(self):
         BASE_DIR = Path(__file__).resolve().parent
         DATA_PATH = BASE_DIR / "sp500_data" / "sp500_processed_data.pq"
-        FACTOR_PATH = BASE_DIR / "factors" / "factors.pq"
         self.cleaned_data = pd.read_parquet(DATA_PATH)
-        # self.factors = pd.read_parquet(FACTOR_PATH)
+
 
     def _resample_trading_days(self):
         df = self.cleaned_data.copy()
@@ -110,7 +113,7 @@ class FactorEvaluation:
             result[return_col] = result[return_col].where(consecutive)
 
             return (
-                result.rename(columns={"ticker": "equity"})
+                result.assign(equity=result['permno'])
                 [["date", "permno", "equity", return_col]]
                 .reset_index(drop=True)
             )
@@ -125,6 +128,14 @@ class FactorEvaluation:
 
     def _calculate_period_ic(self, factors, returns, dates, return_col):
         # Map next period's return to current formation date
+        # duplicates = returns[
+        #     returns.duplicated(
+        #         ["date", "equity"], keep=False
+        #     )
+        # ].sort_values(["date", "equity", "permno"])
+        #
+        # print(duplicates.head(50).to_string(index=False))
+
         calendar = (
             pd.to_datetime(dates["date"])
             .drop_duplicates()
@@ -152,6 +163,20 @@ class FactorEvaluation:
         # Merge factors with next-period returns
         factor_data = factors.copy()
         factor_data["date"] = pd.to_datetime(factor_data["date"])
+
+        #--------------------debug---------------------------
+        # duplicates = forward_returns[
+        #     forward_returns.duplicated(
+        #         ["date", "equity"], keep=False
+        #     )
+        # ].sort_values(["date", "equity"])
+        #
+        # if not duplicates.empty:
+        #     print(duplicates.to_string(index=False))
+        #     print("Number of duplicate rows:", len(duplicates))
+        #
+        #     raise ValueError("Duplicate date-equity returns.")
+        #---------------------------------
 
         if forward_returns.duplicated(["date", "equity"]).any():
             raise ValueError("Duplicate date-equity returns.")
@@ -239,6 +264,8 @@ class FactorEvaluation:
             return result.sort_values(
                 "abs_icir", ascending=False
             ).reset_index(drop=True)
+
+        self.calculate_ic()
 
         self.weekly_ic_summary = summarize(self.weekly_ic)
         self.monthly_ic_summary = summarize(self.monthly_ic)
