@@ -1,12 +1,20 @@
 from pathlib import Path
 from factors import CalculateFactors
 from factor_evaluation import FactorEvaluation
+from portfolio import PortfolioBuilder
+from backtester import Backtester
 import gc
 import pandas as pd
 
 
 calculate = True
 evaluate = True
+backtest = True
+
+BACKTEST_TOP_QUANTILE = 0.10
+BACKTEST_COST_BPS = 0.0
+BACKTEST_RISK_FREE = 0.015
+BACKTEST_BENCHMARK = "equal"
 
 if __name__ == '__main__':
     # Relative to the current project's main.py
@@ -156,3 +164,64 @@ if __name__ == '__main__':
         gc.collect()
 
         print("\nAll factor evaluations completed.")
+
+    if backtest:
+        BACKTEST_DIR = BASE_DIR / "backtest"
+        BACKTEST_DIR.mkdir(parents=True, exist_ok=True)
+
+        factor_files = sorted(FACTOR_DIR.glob("*.pq"))
+        if not factor_files:
+            raise FileNotFoundError(
+                f"No factor files in {FACTOR_DIR}. Run the calculate step first."
+            )
+
+        builder = PortfolioBuilder(top_quantile=BACKTEST_TOP_QUANTILE)
+        universe_mask = builder.membership_mask(builder.calendar)
+        summary_rows = []
+        holdings_frames = []
+
+        for factor_path in factor_files:
+            print(f"\nBacktesting: {factor_path.stem}")
+            factors = pd.read_parquet(factor_path)
+
+            for factor_name, group in factors.groupby("factor_name", sort=False):
+                holdings = builder.build_holdings(group)
+                if holdings.empty:
+                    print(f"  {factor_name}: no holdings, skipped.")
+                    continue
+
+                schedule = builder.schedule(holdings)
+                tester = Backtester(
+                    builder.data,
+                    schedule,
+                    cost_bps=BACKTEST_COST_BPS,
+                    risk_free=BACKTEST_RISK_FREE,
+                    benchmark=BACKTEST_BENCHMARK,
+                    universe_mask=universe_mask,
+                )
+                row = tester.summary_row(factor_name=factor_name)
+                summary_rows.append(row)
+                holdings_frames.append(holdings)
+
+                print(
+                    f"  {factor_name}: ann.ret {row['annual_return']:.1%}, "
+                    f"Sharpe {row['sharpe_ratio']:.2f}, "
+                    f"IR {row['information_ratio']:.2f}, "
+                    f"turnover {row['avg_monthly_turnover']:.1%}"
+                )
+
+            del factors
+            gc.collect()
+
+        summary = pd.DataFrame(summary_rows).sort_values(
+            "sharpe_ratio", ascending=False
+        )
+        summary.to_excel(BACKTEST_DIR / "backtest_summary.xlsx", index=False)
+
+        if holdings_frames:
+            pd.concat(holdings_frames, ignore_index=True).to_parquet(
+                BACKTEST_DIR / "holdings.pq", index=False
+            )
+
+        print(f"\nBacktest summary saved: {BACKTEST_DIR / 'backtest_summary.xlsx'}")
+
